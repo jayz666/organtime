@@ -1,8 +1,113 @@
+local resourceName = GetCurrentResourceName()
+
 local sedatedPeds = {}
 local inspectedPeds = {}
 local harvestedPeds = {}
 local carryingPed
 local carriedPeds = {}
+
+local errorMessages = {
+    disabled = { title = 'Unavailable', description = 'This feature is disabled on this server' },
+    cooldown = { title = 'Slow down', description = 'You have to wait before requesting another contract' },
+    max_active = { title = 'No contract', description = 'You already have the maximum number of active contracts' },
+    unknown_contract = { title = 'Contract not found', description = 'That contract no longer exists' },
+    expired = { title = 'Contract expired', description = 'The deadline has passed' },
+    no_matching_organ = { title = 'Contract not completed', description = 'You do not have a matching organ' },
+    invalid_buyer = { title = 'Unknown buyer', description = 'This buyer is not available' },
+    invalid_player = { title = 'Sale failed', description = 'The server could not verify your position' },
+    invalid_target = { title = 'Invalid target', description = 'The body could not be identified' },
+    too_far = { title = 'Too far away', description = 'Get closer to the buyer' },
+    market_unavailable = { title = 'Market unavailable', description = 'This buyer has no prices right now' },
+    no_cooler = { title = 'No cooler', description = 'You need a transplant cooler' },
+    cooler_full = { title = 'Cooler full', description = 'Your transplant cooler has no free space' },
+    no_organs = { title = 'No organs left', description = 'The body has been fully harvested' },
+    no_sellable_organs = { title = 'No sale', description = 'Nothing in your cooler is worth anything here' },
+    no_magic_dust = { title = 'Sedation failed', description = 'You have no magic dust' },
+    no_scalpel = { title = 'Inspection failed', description = 'You need a scalpel' },
+    no_scanner = { title = 'Inspection failed', description = 'You need a portable scanner' },
+    no_bonesaw = { title = 'Extraction failed', description = 'You need a bonesaw' },
+    no_surgical_kit = { title = 'Extraction failed', description = 'You need a surgical kit' },
+    no_coolant = { title = 'No coolant', description = 'You have no dry ice' },
+    no_hack_zero = { title = 'Hack failed', description = 'You have no hack zero left' },
+    not_inspected = { title = 'Extraction failed', description = 'Inspect the body again before extracting' },
+    invalid_item = { title = 'Failed', description = 'That item cannot be used here' },
+    invalid_count = { title = 'Failed', description = 'Invalid item amount' },
+    missing_item = { title = 'Failed', description = 'You do not have that item' },
+    payment_failed = { title = 'Payment failed', description = 'The payment could not be processed, contact an admin' },
+    inventory_error = { title = 'Inventory error', description = 'Your inventory could not be updated, try again' },
+    callback_failed = { title = 'Server error', description = 'The server did not respond, try again' },
+}
+
+local function logError(context, err)
+    print(('[%s] [ERROR] %s: %s'):format(resourceName, context, tostring(err)))
+end
+
+local function notifyError(code, context)
+    local message = errorMessages[code]
+    if not message then
+        logError(context or 'notifyError', ('unmapped error code "%s"'):format(tostring(code)))
+        message = { title = 'Failed', description = 'Something went wrong' }
+    end
+    lib.notify({ title = message.title, description = message.description, type = 'error' })
+end
+
+--- Awaits a server callback, surfacing transport errors instead of hanging on nil.
+local function requestServer(name, ...)
+    local ok, result = pcall(lib.callback.await, name, false, ...)
+    if not ok then
+        logError(('callback %s'):format(name), result)
+        return nil
+    end
+    return result
+end
+
+--- Awaits a callback that answers with { success = ..., error = ... }.
+--- Returns the response on success, or nil after notifying the player.
+local function requestResult(name, ...)
+    local response = requestServer(name, ...)
+    if type(response) ~= 'table' then
+        if response ~= nil then
+            logError(('callback %s'):format(name), ('unexpected response type %s'):format(type(response)))
+        end
+        notifyError('callback_failed', name)
+        return nil
+    end
+
+    if not response.success then
+        notifyError(response.error, name)
+        return nil, response.error
+    end
+
+    return response
+end
+
+local function loadModel(model, context)
+    if not IsModelValid(model) then
+        logError(context, ('invalid model %s'):format(tostring(model)))
+        return false
+    end
+
+    RequestModel(model)
+    local deadline = GetGameTimer() + 10000
+    while not HasModelLoaded(model) do
+        if GetGameTimer() > deadline then
+            logError(context, ('timed out loading model %s'):format(tostring(model)))
+            return false
+        end
+        Wait(0)
+    end
+
+    return true
+end
+
+local function loadAnimDict(dict, context)
+    local ok, err = pcall(lib.requestAnimDict, dict)
+    if not ok then
+        logError(context, ('could not load anim dict %s: %s'):format(tostring(dict), tostring(err)))
+        return false
+    end
+    return true
+end
 
 local function getWitnessCount(coords, range)
     local count = 0
@@ -30,7 +135,11 @@ end
 local function checkCrime(action, coords)
     local witnesses = getWitnessCount(coords, 20.0)
     local cctv = isInCctv(coords)
-    local alerted = lib.callback.await('custom_organ_harvest:crimeCheck', false, action, coords, { witnesses = witnesses, cctv = cctv })
+    local alerted = requestServer('custom_organ_harvest:crimeCheck', action, coords, { witnesses = witnesses, cctv = cctv })
+    if alerted == nil then
+        logError('checkCrime', ('no crime check response for action "%s"'):format(tostring(action)))
+        return
+    end
     if alerted then
         lib.notify({ title = 'Reported!', description = 'The police have been alerted', type = 'error' })
     end
@@ -39,12 +148,17 @@ end
 RegisterNetEvent('custom_organ_harvest:client:spawnEvidence', function(coords, evType)
     if evType == 'blood' and Config.Crime and Config.Crime.blood and Config.Crime.blood.prop then
         local model = joaat(Config.Crime.blood.prop)
-        RequestModel(model)
-        while not HasModelLoaded(model) do Wait(0) end
+        if not loadModel(model, 'spawnEvidence') then return end
+
         local prop = CreateObject(model, coords.x, coords.y, coords.z, false, false, false)
+        SetModelAsNoLongerNeeded(model)
+        if not prop or prop == 0 then
+            logError('spawnEvidence', ('could not create blood prop %s'):format(Config.Crime.blood.prop))
+            return
+        end
+
         PlaceObjectOnGroundProperly(prop)
         SetEntityAsNoLongerNeeded(prop)
-        SetModelAsNoLongerNeeded(model)
     end
 end)
 
@@ -58,11 +172,6 @@ end
 
 local function isHarvested(entity)
     return harvestedPeds[entity] == true
-end
-
-local function playAnim(dict, clip)
-    lib.requestAnimDict(dict)
-    TaskPlayAnim(cache.ped, dict, clip, 8.0, -8.0, -1, 1, 0, false, false, false)
 end
 
 local function stopAnim()
@@ -95,14 +204,20 @@ end
 CreateThread(function()
     for _, buyer in ipairs(Config.Buyers) do
         local model = joaat(buyer.model)
-        RequestModel(model)
-        while not HasModelLoaded(model) do Wait(0) end
+        if not loadModel(model, ('buyer %s'):format(buyer.id)) then
+            goto continue
+        end
 
         local ped = CreatePed(4, model, buyer.coords.x, buyer.coords.y, buyer.coords.z, buyer.heading, true, false)
+        SetModelAsNoLongerNeeded(model)
+        if not ped or ped == 0 then
+            logError(('buyer %s'):format(buyer.id), 'ped could not be created')
+            goto continue
+        end
+
         FreezeEntityPosition(ped, true)
         SetEntityInvincible(ped, true)
         SetBlockingOfNonTemporaryEvents(ped, true)
-        SetModelAsNoLongerNeeded(model)
 
         if buyer.blip and buyer.blip.enabled then
             local blip = AddBlipForCoord(buyer.coords.x, buyer.coords.y, buyer.coords.z)
@@ -121,12 +236,15 @@ CreateThread(function()
                 icon = 'fa-solid fa-clipboard-list',
                 label = 'Request contract',
                 onSelect = function()
-                    local contract = lib.callback.await('custom_organ_harvest:requestContract', false)
-                    if contract then
-                        lib.notify({ title = 'New contract', description = ('Need: %s (%s%%+, age ≤%s, %s)'):format(contract.organLabel, contract.minQuality, contract.maxAge, contract.bloodType), type = 'success' })
-                    else
-                        lib.notify({ title = 'No contract', description = 'Too many active contracts or on cooldown', type = 'error' })
-                    end
+                    local response = requestResult('custom_organ_harvest:requestContract')
+                    if not response then return end
+
+                    local contract = response.contract
+                    lib.notify({
+                        title = 'New contract',
+                        description = ('Need: %s (%s%%+, age ≤%s, %s)'):format(contract.organLabel, contract.minQuality, contract.maxAge, contract.bloodType),
+                        type = 'success',
+                    })
                 end
             },
             {
@@ -143,11 +261,8 @@ CreateThread(function()
                 label = ('Sell organs (%s)'):format(buyer.label),
                 items = Config.Items.cooler,
                 onSelect = function()
-                    local info = lib.callback.await('custom_organ_harvest:getMarketInfo', false, buyer.id)
-                    if not info then
-                        lib.notify({ title = 'Market unavailable', type = 'error' })
-                        return
-                    end
+                    local info = requestResult('custom_organ_harvest:getMarketInfo', buyer.id)
+                    if not info then return end
 
                     local lines = {}
                     table.insert(lines, ('Price multiplier: %.2fx'):format(info.multiplier))
@@ -170,18 +285,15 @@ CreateThread(function()
                     })
 
                     if confirm then
-                        local total = lib.callback.await('custom_organ_harvest:sellOrgans', false, buyer.id)
-                        if total and total > 0 then
-                            lib.notify({ title = 'Sold', description = ('Earned $%s'):format(total), type = 'success' })
-                        elseif total == 0 then
-                            lib.notify({ title = 'No sale', description = 'No sellable organs or no demand', type = 'error' })
-                        else
-                            lib.notify({ title = 'Sale failed', type = 'error' })
-                        end
+                        local sale = requestResult('custom_organ_harvest:sellOrgans', buyer.id)
+                        if not sale then return end
+                        lib.notify({ title = 'Sold', description = ('Earned $%s'):format(sale.total), type = 'success' })
                     end
                 end
             }
         })
+
+        ::continue::
     end
 end)
 
@@ -207,18 +319,15 @@ exports.ox_target:addGlobalPed({
                 anim = { dict = 'mini@repair', clip = 'fixing_a_ped' }
             }) then
                 local netId = NetworkGetNetworkIdFromEntity(entity)
-                local used = lib.callback.await('custom_organ_harvest:sedatePed', false, netId)
-                if used then
-                    SetPedToRagdoll(entity, 2000, 2000, 0, false, false, false)
-                    SetEntityHealth(entity, 0)
-                    sedatedPeds[entity] = true
-                    checkCrime('sedate', GetEntityCoords(entity))
-                    stopAnim()
-                    lib.notify({ title = 'Sedated', description = 'You can now inspect the body', type = 'success' })
-                else
-                    stopAnim()
-                    lib.notify({ title = 'Sedation failed', description = 'No magic dust', type = 'error' })
-                end
+                local response = requestResult('custom_organ_harvest:sedatePed', netId)
+                stopAnim()
+                if not response then return end
+
+                SetPedToRagdoll(entity, 2000, 2000, 0, false, false, false)
+                SetEntityHealth(entity, 0)
+                sedatedPeds[entity] = true
+                checkCrime('sedate', GetEntityCoords(entity))
+                lib.notify({ title = 'Sedated', description = 'You can now inspect the body', type = 'success' })
             else
                 stopAnim()
             end
@@ -235,7 +344,11 @@ exports.ox_target:addGlobalPed({
             local entity = data.entity
             if carryingPed then return end
 
-            lib.requestAnimDict(Config.Carry.animDict)
+            if not loadAnimDict(Config.Carry.animDict, 'pickup_ped') then
+                lib.notify({ title = 'Pick up failed', description = 'The carry animation could not be loaded', type = 'error' })
+                return
+            end
+
             TaskPlayAnim(cache.ped, Config.Carry.animDict, Config.Carry.animClip, 8.0, -8.0, -1, 49, 0, false, false, false)
             AttachEntityToEntity(
                 entity, cache.ped, GetPedBoneIndex(cache.ped, Config.Carry.boneIndex),
@@ -267,17 +380,19 @@ exports.ox_target:addGlobalPed({
                 anim = { dict = 'mini@repair', clip = 'fixing_a_ped' }
             }) then
                 local netId = NetworkGetNetworkIdFromEntity(entity)
-                local organ = lib.callback.await('custom_organ_harvest:inspectPed', false, netId)
-                if organ then
-                    inspectedPeds[entity] = organ
-                    checkCrime('inspect', GetEntityCoords(entity))
-                    stopAnim()
-                    lib.notify({ title = 'Inspection complete', description = ('Found: %s'):format(organ.label), type = 'success' })
-                else
-                    stopAnim()
-                    harvestedPeds[entity] = true
-                    lib.notify({ title = 'No organs left', description = 'The body has been fully harvested', type = 'error' })
+                local response, err = requestResult('custom_organ_harvest:inspectPed', netId)
+                stopAnim()
+
+                if not response then
+                    if err == 'no_organs' then
+                        harvestedPeds[entity] = true
+                    end
+                    return
                 end
+
+                inspectedPeds[entity] = response.organ
+                checkCrime('inspect', GetEntityCoords(entity))
+                lib.notify({ title = 'Inspection complete', description = ('Found: %s'):format(response.organ.label), type = 'success' })
             else
                 stopAnim()
             end
@@ -306,17 +421,28 @@ exports.ox_target:addGlobalPed({
             }) then
                 local netId = NetworkGetNetworkIdFromEntity(entity)
                 local weapon = GetPedCauseOfDeath(entity) or 0
-                local added = lib.callback.await('custom_organ_harvest:extractOrgan', false, netId, weapon)
-                if added then
-                    inspectedPeds[entity] = nil
-                    checkCrime('extract', GetEntityCoords(entity))
-                    stopAnim()
-                    local status = added.damaged and ' (damaged)' or ''
-                    lib.notify({ title = 'Organ extracted', description = ('%s%s stored in cooler (quality: %s%%)'):format(added.label, status, added.quality), type = added.damaged and 'warning' or 'success' })
-                else
-                    stopAnim()
-                    lib.notify({ title = 'No room', description = 'Get a transplant cooler or it is full', type = 'error' })
+                local response, err = requestResult('custom_organ_harvest:extractOrgan', netId, weapon)
+                stopAnim()
+
+                if not response then
+                    if err == 'no_organs' then
+                        inspectedPeds[entity] = nil
+                        harvestedPeds[entity] = true
+                    elseif err == 'not_inspected' then
+                        inspectedPeds[entity] = nil
+                    end
+                    return
                 end
+
+                local extracted = response.organ
+                inspectedPeds[entity] = nil
+                checkCrime('extract', GetEntityCoords(entity))
+                local status = extracted.damaged and ' (damaged)' or ''
+                lib.notify({
+                    title = 'Organ extracted',
+                    description = ('%s%s stored in cooler (quality: %s%%)'):format(extracted.label, status, extracted.quality),
+                    type = extracted.damaged and 'warning' or 'success',
+                })
             else
                 stopAnim()
             end
@@ -326,20 +452,14 @@ exports.ox_target:addGlobalPed({
 
 -- Item exports
 exports('useHackZero', function()
-    local result = lib.callback.await('custom_organ_harvest:useHackZero', false)
-    if result then
-        lib.notify({ title = 'Hack success', description = 'You gained $500 and a market lead', type = 'success' })
-    else
-        lib.notify({ title = 'Hack failed', description = 'No hack zero left', type = 'error' })
-    end
+    local response = requestResult('custom_organ_harvest:useHackZero')
+    if not response then return end
+    lib.notify({ title = 'Hack success', description = ('You gained $%s and a market lead'):format(response.amount), type = 'success' })
 end)
 
 exports('useCooler', function()
-    local info = lib.callback.await('custom_organ_harvest:getCoolerInfo', false)
-    if not info then
-        lib.notify({ title = 'No cooler', type = 'error' })
-        return
-    end
+    local info = requestResult('custom_organ_harvest:getCoolerInfo')
+    if not info then return end
 
     local now = os.time()
     local options = {}
@@ -394,17 +514,19 @@ exports('useCooler', function()
 end)
 
 exports('refillCoolant', function()
-    local ok = lib.callback.await('custom_organ_harvest:refillCoolant', false)
-    if ok then
-        lib.notify({ title = 'Coolant added', type = 'success' })
-    else
-        lib.notify({ title = 'No coolant or cooler', type = 'error' })
-    end
+    local response = requestResult('custom_organ_harvest:refillCoolant')
+    if not response then return end
+    lib.notify({ title = 'Coolant added', type = 'success' })
 end)
 
 exports('openContracts', function()
-    local contracts = lib.callback.await('custom_organ_harvest:getContracts', false)
-    if not contracts or #contracts == 0 then
+    local contracts = requestServer('custom_organ_harvest:getContracts')
+    if contracts == nil then
+        notifyError('callback_failed', 'openContracts')
+        return
+    end
+
+    if #contracts == 0 then
         lib.notify({ title = 'No active contracts', type = 'info' })
         return
     end
@@ -416,12 +538,13 @@ exports('openContracts', function()
             title = ('%s | %s%%+ | age ≤ %s | %s'):format(contract.organLabel, contract.minQuality, contract.maxAge, contract.bloodType),
             description = ('Difficulty %s | Payout $%s | Rep +%s | Expires %s'):format(contract.difficulty, contract.payout, contract.reputation, expires),
             onSelect = function()
-                local ok = lib.callback.await('custom_organ_harvest:completeContract', false, contract.id)
-                if ok then
-                    lib.notify({ title = 'Contract completed', description = ('Earned $%s and %s rep'):format(contract.payout, contract.reputation), type = 'success' })
-                else
-                    lib.notify({ title = 'Contract not completed', description = 'You do not have a matching organ', type = 'error' })
-                end
+                local response = requestResult('custom_organ_harvest:completeContract', contract.id)
+                if not response then return end
+                lib.notify({
+                    title = 'Contract completed',
+                    description = ('Earned $%s and %s rep'):format(response.payout, response.reputation),
+                    type = 'success',
+                })
             end,
         })
     end
@@ -456,6 +579,8 @@ exports.ox_target:addGlobalVehicle({
             if carryingPed then
                 if not DoesEntityExist(carryingPed) then
                     carryingPed = nil
+                    stopAnim()
+                    lib.notify({ title = 'Body lost', description = 'The body no longer exists', type = 'error' })
                     return
                 end
 
@@ -472,6 +597,7 @@ exports.ox_target:addGlobalVehicle({
                 local ped = carriedPeds[vehicle]
                 if not DoesEntityExist(ped) then
                     carriedPeds[vehicle] = nil
+                    lib.notify({ title = 'Body lost', description = 'The stored body no longer exists', type = 'error' })
                     return
                 end
 
