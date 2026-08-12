@@ -1,7 +1,9 @@
-local organPrices = {}
-for _, organ in ipairs(Config.Organs) do
-    organPrices[organ.name] = organ.price
-end
+local organPrices = Utils.mapOrgans('price')
+local organLabels = Utils.mapOrgans('label')
+
+local hasItem = ServerUtils.hasItem
+local removeItem = ServerUtils.removeItem
+local saveCoolerMetadata = ServerUtils.saveCoolerMetadata
 
 local inspections = {}
 local pedOrgans = {}
@@ -40,12 +42,11 @@ local function generateMarket()
         end
 
         if math.random(1, 100) <= Config.Market.rareRequestChance then
-            local request = Config.Organs[math.random(1, #Config.Organs)]
-            data.rareRequest = request.name
+            data.rareRequest = Utils.pickRandom(Config.Organs).name
         end
 
         if math.random(1, 100) <= Config.Market.bloodTypeChance then
-            data.bloodType = Config.DonorInfo.bloodTypes[math.random(1, #Config.DonorInfo.bloodTypes)]
+            data.bloodType = Utils.pickRandom(Config.DonorInfo.bloodTypes)
         end
 
         market[buyer.id] = data
@@ -86,19 +87,11 @@ local function getWeaponGroup(hash)
 end
 
 local function isGunGroup(group)
-    if not group then return false end
-    for _, g in ipairs(Config.OrganQuality.weaponGroups.guns) do
-        if group == g then return true end
-    end
-    return false
+    return group ~= nil and Utils.contains(Config.OrganQuality.weaponGroups.guns, group)
 end
 
 local function isExplosiveGroup(group)
-    if not group then return false end
-    for _, g in ipairs(Config.OrganQuality.weaponGroups.explosions) do
-        if group == g then return true end
-    end
-    return false
+    return group ~= nil and Utils.contains(Config.OrganQuality.weaponGroups.explosions, group)
 end
 
 local function calculateQuality(weaponHash)
@@ -121,9 +114,7 @@ local function calculateQuality(weaponHash)
 
     quality = quality - math.random(Config.OrganQuality.degradation.min, Config.OrganQuality.degradation.max)
 
-    if quality > 100 then quality = 100 end
-    if quality < 1 then quality = 1 end
-    return quality
+    return Utils.clamp(quality, 1, 100)
 end
 
 local function getCauseOfDeath(weaponHash)
@@ -145,19 +136,19 @@ local function buildDonorInfo(weaponHash, quality)
     local now = os.time()
     return {
         quality = quality,
-        bloodType = Config.DonorInfo.bloodTypes[math.random(1, #Config.DonorInfo.bloodTypes)],
+        bloodType = Utils.pickRandom(Config.DonorInfo.bloodTypes),
         age = math.random(Config.DonorInfo.ageMin, Config.DonorInfo.ageMax),
-        sex = Config.DonorInfo.sexes[math.random(1, #Config.DonorInfo.sexes)],
+        sex = Utils.pickRandom(Config.DonorInfo.sexes),
         causeOfDeath = getCauseOfDeath(weaponHash),
         harvestedAt = now,
         expiresAt = now + (Config.Preservation.spoilMinutes * 60),
-        donorId = ('%s%s'):format(Config.DonorInfo.idPrefix, math.random(1000, 9999)),
+        donorId = Utils.randomId(Config.DonorInfo.idPrefix, 1000, 9999),
     }
 end
 
 local function findCooler(source)
-    local slots = exports.ox_inventory:Search(source, 'slots', Config.Items.cooler)
-    if not slots or #slots == 0 then return nil end
+    local slots = ServerUtils.getCoolerSlots(source)
+    if not slots then return nil end
     for _, slot in pairs(slots) do
         local organs = slot.metadata and slot.metadata.organs or {}
         if #organs < Config.MaxCoolerStorage then
@@ -172,10 +163,7 @@ local function updateCoolerSlot(source, slot)
     local metadata = slot.metadata or {}
     local organs = metadata.organs or {}
     if #organs == 0 then
-        metadata.lastUpdate = os.time()
-        if not metadata.coolantUntil then metadata.coolantUntil = 0 end
-        exports.ox_inventory:SetMetadata(source, slot.slot, metadata)
-        return metadata
+        return saveCoolerMetadata(source, slot, metadata)
     end
 
     local now = os.time()
@@ -202,14 +190,7 @@ local function updateCoolerSlot(source, slot)
         end
     end
 
-    metadata.lastUpdate = now
-    if not metadata.coolantUntil then metadata.coolantUntil = 0 end
-    exports.ox_inventory:SetMetadata(source, slot.slot, metadata)
-    return metadata
-end
-
-local function generateSerial()
-    return ('COOL%s'):format(math.random(100000, 999999))
+    return saveCoolerMetadata(source, slot, metadata)
 end
 
 generateMarket()
@@ -227,6 +208,11 @@ local function triggerPoliceAlert(source, coords, action)
             exports.qbx_police:SendDispatch(coords, message)
         end)
     end
+end
+
+local function addEvidence(source, evType, coords, timestamp)
+    evidence[source] = evidence[source] or {}
+    table.insert(evidence[source], { type = evType, coords = coords, timestamp = timestamp or os.time(), source = source })
 end
 
 local function scheduleBodyDiscovery(source, coords)
@@ -256,14 +242,12 @@ lib.callback.register('custom_organ_harvest:crimeCheck', function(source, action
     chance = math.min(100, chance)
 
     if Config.Crime.blood and Config.Crime.blood.enabled and math.random(1, 100) <= Config.Crime.blood.chance then
-        evidence[source] = evidence[source] or {}
-        table.insert(evidence[source], { type = 'blood', coords = coords, timestamp = now })
+        addEvidence(source, 'blood', coords, now)
         TriggerClientEvent('custom_organ_harvest:client:spawnEvidence', -1, coords, 'blood')
     end
 
     if Config.Crime.fingerprints and Config.Crime.fingerprints.enabled and math.random(1, 100) <= Config.Crime.fingerprints.chance then
-        evidence[source] = evidence[source] or {}
-        table.insert(evidence[source], { type = 'fingerprint', coords = coords, timestamp = now, source = source })
+        addEvidence(source, 'fingerprint', coords, now)
     end
 
     if action == 'sedate' and Config.Crime.bodyDiscovery and Config.Crime.bodyDiscovery.enabled then
@@ -287,19 +271,13 @@ local lastContractRequest = {}
 
 local function generateContract(source)
     if not Config.Contracts.enabled then return nil end
-    local contracts = activeContracts[source] or {}
-
     local now = os.time()
-    for i = #contracts, 1, -1 do
-        if contracts[i].expiresAt < now then
-            table.remove(contracts, i)
-        end
-    end
+    local contracts = Utils.removeExpired(activeContracts[source] or {}, now)
 
     if #contracts >= Config.Contracts.maxActive then return nil end
 
-    local organ = Config.Organs[math.random(1, #Config.Organs)]
-    local bloodType = Config.DonorInfo.bloodTypes[math.random(1, #Config.DonorInfo.bloodTypes)]
+    local organ = Utils.pickRandom(Config.Organs)
+    local bloodType = Utils.pickRandom(Config.DonorInfo.bloodTypes)
     local minQuality = math.random(70, 95)
     local maxAge = math.random(25, 65)
     local difficulty = 1
@@ -313,7 +291,7 @@ local function generateContract(source)
     local rep = math.floor(Config.Contracts.baseReputation * difficulty)
 
     local contract = {
-        id = ('CNT%s'):format(math.random(100000, 999999)),
+        id = Utils.randomId('CNT'),
         organName = organ.name,
         organLabel = organ.label,
         bloodType = bloodType,
@@ -339,14 +317,7 @@ lib.callback.register('custom_organ_harvest:requestContract', function(source)
 end)
 
 lib.callback.register('custom_organ_harvest:getContracts', function(source)
-    local contracts = activeContracts[source] or {}
-    local now = os.time()
-    for i = #contracts, 1, -1 do
-        if contracts[i].expiresAt < now then
-            table.remove(contracts, i)
-        end
-    end
-    return contracts
+    return Utils.removeExpired(activeContracts[source] or {})
 end)
 
 lib.callback.register('custom_organ_harvest:completeContract', function(source, contractId)
@@ -362,10 +333,9 @@ lib.callback.register('custom_organ_harvest:completeContract', function(source, 
         return false
     end
 
-    local slots = exports.ox_inventory:Search(source, 'slots', Config.Items.cooler)
-    if not slots or #slots == 0 then return false end
+    local slot = ServerUtils.getFirstCoolerSlot(source)
+    if not slot then return false end
 
-    local slot = slots[1]
     local metadata = updateCoolerSlot(source, slot)
     local organs = metadata.organs or {}
 
@@ -377,9 +347,7 @@ lib.callback.register('custom_organ_harvest:completeContract', function(source, 
         then
             table.remove(organs, i)
             metadata.organs = organs
-            metadata.lastUpdate = os.time()
-            metadata.coolantUntil = metadata.coolantUntil or 0
-            exports.ox_inventory:SetMetadata(source, slot.slot, metadata)
+            saveCoolerMetadata(source, slot, metadata)
 
             table.remove(contracts, index)
             reputation[source] = (reputation[source] or 0) + contract.reputation
@@ -391,25 +359,22 @@ lib.callback.register('custom_organ_harvest:completeContract', function(source, 
 end)
 
 lib.callback.register('custom_organ_harvest:consumeItem', function(source, item, count)
-    return exports.ox_inventory:RemoveItem(source, item, count or 1)
+    return removeItem(source, item, count)
 end)
 
 lib.callback.register('custom_organ_harvest:sedatePed', function(source, netId)
     if not pedOrgans[netId] then
-        local removed = exports.ox_inventory:RemoveItem(source, Config.Items.magicDust, 1)
-        if not removed then return false end
+        if not removeItem(source, Config.Items.magicDust) then return false end
         pedOrgans[netId] = buildPedOrgans()
     end
     return true
 end)
 
 lib.callback.register('custom_organ_harvest:inspectPed', function(source, netId)
-    local hasScalpel = exports.ox_inventory:Search(source, 'count', Config.Items.scalpel) > 0
-    if not hasScalpel then return false end
+    if not hasItem(source, Config.Items.scalpel) then return false end
 
-    if Config.MedicalEquipment.inspect.requireScanner then
-        local hasScanner = exports.ox_inventory:Search(source, 'count', Config.MedicalEquipment.portableScanner) > 0
-        if not hasScanner then return false end
+    if Config.MedicalEquipment.inspect.requireScanner and not hasItem(source, Config.MedicalEquipment.portableScanner) then
+        return false
     end
 
     local organs = pedOrgans[netId]
@@ -418,8 +383,7 @@ lib.callback.register('custom_organ_harvest:inspectPed', function(source, netId)
         return false
     end
 
-    local removed = exports.ox_inventory:RemoveItem(source, Config.Items.scalpel, 1)
-    if not removed then return false end
+    if not removeItem(source, Config.Items.scalpel) then return false end
 
     local index = math.random(1, #organs)
     local organ = organs[index]
@@ -428,12 +392,10 @@ lib.callback.register('custom_organ_harvest:inspectPed', function(source, netId)
 end)
 
 lib.callback.register('custom_organ_harvest:extractOrgan', function(source, netId, weaponHash)
-    local hasBonesaw = exports.ox_inventory:Search(source, 'count', Config.Items.bonesaw) > 0
-    if not hasBonesaw then return false end
+    if not hasItem(source, Config.Items.bonesaw) then return false end
 
-    if Config.MedicalEquipment.extract.requireSurgicalKit then
-        local hasSurgicalKit = exports.ox_inventory:Search(source, 'count', Config.MedicalEquipment.surgicalKit) > 0
-        if not hasSurgicalKit then return false end
+    if Config.MedicalEquipment.extract.requireSurgicalKit and not hasItem(source, Config.MedicalEquipment.surgicalKit) then
+        return false
     end
 
     local data = inspections[source]
@@ -457,17 +419,16 @@ lib.callback.register('custom_organ_harvest:extractOrgan', function(source, netI
         return false
     end
 
-    local removedBonesaw = exports.ox_inventory:RemoveItem(source, Config.Items.bonesaw, 1)
-    if not removedBonesaw then return false end
+    if not removeItem(source, Config.Items.bonesaw) then return false end
 
     if Config.MedicalEquipment.extract.requireSurgicalKit and Config.MedicalEquipment.extract.consumeSurgicalKit then
-        exports.ox_inventory:RemoveItem(source, Config.MedicalEquipment.surgicalKit, 1)
+        removeItem(source, Config.MedicalEquipment.surgicalKit)
     end
 
-    local hasPreservation = exports.ox_inventory:Search(source, 'count', Config.MedicalEquipment.preservationSolution) > 0
-    local usePreservation = hasPreservation and Config.MedicalEquipment.extract.consumePreservation
+    local usePreservation = Config.MedicalEquipment.extract.consumePreservation
+        and hasItem(source, Config.MedicalEquipment.preservationSolution)
     if usePreservation then
-        exports.ox_inventory:RemoveItem(source, Config.MedicalEquipment.preservationSolution, 1)
+        removeItem(source, Config.MedicalEquipment.preservationSolution)
     end
 
     local organ = table.remove(organs, found)
@@ -492,8 +453,7 @@ lib.callback.register('custom_organ_harvest:extractOrgan', function(source, netI
         quality = quality - math.random(Config.MedicalEquipment.extract.failDamage.min, Config.MedicalEquipment.extract.failDamage.max)
     end
 
-    if quality > 100 then quality = 100 end
-    if quality < 1 then quality = 1 end
+    quality = Utils.clamp(quality, 1, 100)
 
     local donor = buildDonorInfo(weaponHash, quality)
     donor.name = organ.name
@@ -508,11 +468,9 @@ lib.callback.register('custom_organ_harvest:extractOrgan', function(source, netI
     if #coolerOrgans >= Config.MaxCoolerStorage then return false end
 
     table.insert(coolerOrgans, donor)
-    metadata.BoxSerial = metadata.BoxSerial or generateSerial()
+    metadata.BoxSerial = metadata.BoxSerial or Utils.randomId('COOL')
     metadata.organs = coolerOrgans
-    metadata.lastUpdate = os.time()
-    metadata.coolantUntil = metadata.coolantUntil or 0
-    exports.ox_inventory:SetMetadata(source, slot.slot, metadata)
+    saveCoolerMetadata(source, slot, metadata)
 
     return donor
 end)
@@ -529,10 +487,9 @@ lib.callback.register('custom_organ_harvest:sellOrgans', function(source, buyerI
     local data = market[buyerId]
     if not data then return nil end
 
-    local slots = exports.ox_inventory:Search(source, 'slots', Config.Items.cooler)
-    if not slots or #slots == 0 then return nil end
+    local slot = ServerUtils.getFirstCoolerSlot(source)
+    if not slot then return nil end
 
-    local slot = slots[1]
     local metadata = updateCoolerSlot(source, slot)
     local organs = metadata.organs or {}
 
@@ -551,9 +508,7 @@ lib.callback.register('custom_organ_harvest:sellOrgans', function(source, buyerI
     end
 
     metadata.organs = {}
-    metadata.lastUpdate = os.time()
-    metadata.coolantUntil = metadata.coolantUntil or 0
-    exports.ox_inventory:SetMetadata(source, slot.slot, metadata)
+    saveCoolerMetadata(source, slot, metadata)
 
     exports.qbx_core:AddMoney(source, 'cash', total, ('Organ sale to %s'):format(buyerId))
 
@@ -567,21 +522,16 @@ lib.callback.register('custom_organ_harvest:getMarketInfo', function(source, buy
     local data = market[buyerId]
     if not data then return nil end
 
-    local organNames = {}
-    for _, organ in ipairs(Config.Organs) do
-        organNames[organ.name] = organ.label
-    end
-
     local demands = {}
     for name, count in pairs(data.demands) do
-        table.insert(demands, { name = name, label = organNames[name] or name, count = count })
+        table.insert(demands, { name = name, label = organLabels[name] or name, count = count })
     end
 
     return {
         label = buyer.label,
         multiplier = data.multiplier,
         rareRequest = data.rareRequest,
-        rareRequestLabel = data.rareRequest and organNames[data.rareRequest],
+        rareRequestLabel = data.rareRequest and organLabels[data.rareRequest],
         rareRequestBonus = Config.Market.rareRequestBonus,
         bloodType = data.bloodType,
         bloodTypeBonus = Config.Market.bloodTypeBonus,
@@ -590,37 +540,31 @@ lib.callback.register('custom_organ_harvest:getMarketInfo', function(source, buy
 end)
 
 lib.callback.register('custom_organ_harvest:useHackZero', function(source)
-    local removed = exports.ox_inventory:RemoveItem(source, Config.Items.hackZero, 1)
-    if not removed then return false end
+    if not removeItem(source, Config.Items.hackZero) then return false end
 
     exports.qbx_core:AddMoney(source, 'cash', 500, 'Hack zero reward')
     return true
 end)
 
 lib.callback.register('custom_organ_harvest:getCoolerInfo', function(source)
-    local slots = exports.ox_inventory:Search(source, 'slots', Config.Items.cooler)
-    if not slots or #slots == 0 then return false end
+    local slot = ServerUtils.getFirstCoolerSlot(source)
+    if not slot then return false end
 
-    local slot = slots[1]
     local metadata = updateCoolerSlot(source, slot)
     return { organs = metadata.organs or {}, coolantUntil = metadata.coolantUntil or 0, lastUpdate = metadata.lastUpdate or os.time() }
 end)
 
 lib.callback.register('custom_organ_harvest:refillCoolant', function(source)
-    local slots = exports.ox_inventory:Search(source, 'slots', Config.Items.cooler)
-    if not slots or #slots == 0 then return false end
+    local slot = ServerUtils.getFirstCoolerSlot(source)
+    if not slot then return false end
 
-    local removed = exports.ox_inventory:RemoveItem(source, Config.Preservation.coolantItem, 1)
-    if not removed then return false end
+    if not removeItem(source, Config.Preservation.coolantItem) then return false end
 
-    local slot = slots[1]
     local metadata = slot.metadata or {}
     local now = os.time()
-    local current = metadata.coolantUntil or now
-    if current < now then current = now end
+    local current = math.max(metadata.coolantUntil or now, now)
     metadata.coolantUntil = math.min(current + (Config.Preservation.coolantMinutes * 60), now + (Config.Preservation.coolantMaxStack * 60))
-    metadata.lastUpdate = now
-    exports.ox_inventory:SetMetadata(source, slot.slot, metadata)
+    ServerUtils.saveCoolerMetadata(source, slot, metadata)
     return true
 end)
 
