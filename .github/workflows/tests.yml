@@ -1,0 +1,28 @@
+name: tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  busted:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lua 5.4 and LuaRocks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4 liblua5.4-dev luarocks
+
+      - name: Install test dependencies
+        run: |
+          sudo luarocks --lua-version=5.4 install busted
+          sudo luarocks --lua-version=5.4 install luacov
+
+      - name: Run specs with coverage
+        run: |
+          busted --coverage
+          luacov
+          tail -n 12 luacov.report.out

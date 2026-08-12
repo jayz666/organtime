@@ -85,6 +85,21 @@ Police alerts are sent through the event configured in `Config.Crime.dispatch`:
 - `qbx_police` - pcalls `exports.qbx_police:SendDispatch`.
 - `none` - only prints to console.
 
+## Tests
+
+The gameplay logic is covered by [busted](https://lunarmodules.github.io/busted/) specs that load
+`config.lua`, `client/main.lua` and `server/main.lua` into a stubbed CFX environment
+(`spec/helpers/harness.lua`), so no FiveM server is needed.
+
+```
+sudo apt-get install -y lua5.4 liblua5.4-dev luarocks
+sudo luarocks --lua-version=5.4 install busted
+sudo luarocks --lua-version=5.4 install luacov
+
+busted                 # run the specs
+busted --coverage && luacov && tail -n 12 luacov.report.out
+```
+
 ## Notes
 
 - The supplied PNG images in `install/images/` are named for the items, but you may need to add real images.

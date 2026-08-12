@@ -1,0 +1,12 @@
+include = {
+    '^client/',
+    '^server/',
+    '^config$',
+}
+
+exclude = {
+    '^spec/',
+}
+
+statsfile = 'luacov.stats.out'
+reportfile = 'luacov.report.out'
