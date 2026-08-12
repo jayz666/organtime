@@ -9,13 +9,16 @@ version '1.0.0'
 shared_scripts {
     '@ox_lib/init.lua',
     'config.lua',
+    'shared/utils.lua',
 }
 
 client_scripts {
+    'client/utils.lua',
     'client/main.lua',
 }
 
 server_scripts {
+    'server/utils.lua',
     'server/main.lua',
 }
 

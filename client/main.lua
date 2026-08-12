@@ -1,3 +1,7 @@
+local notify = ClientUtils.notify
+local stopAnim = ClientUtils.stopAnim
+local medicalProgress = ClientUtils.medicalProgress
+
 local sedatedPeds = {}
 local inspectedPeds = {}
 local harvestedPeds = {}
@@ -32,15 +36,13 @@ local function checkCrime(action, coords)
     local cctv = isInCctv(coords)
     local alerted = lib.callback.await('custom_organ_harvest:crimeCheck', false, action, coords, { witnesses = witnesses, cctv = cctv })
     if alerted then
-        lib.notify({ title = 'Reported!', description = 'The police have been alerted', type = 'error' })
+        notify('Reported!', 'The police have been alerted', 'error')
     end
 end
 
 RegisterNetEvent('custom_organ_harvest:client:spawnEvidence', function(coords, evType)
     if evType == 'blood' and Config.Crime and Config.Crime.blood and Config.Crime.blood.prop then
-        local model = joaat(Config.Crime.blood.prop)
-        RequestModel(model)
-        while not HasModelLoaded(model) do Wait(0) end
+        local model = ClientUtils.loadModel(Config.Crime.blood.prop)
         local prop = CreateObject(model, coords.x, coords.y, coords.z, false, false, false)
         PlaceObjectOnGroundProperly(prop)
         SetEntityAsNoLongerNeeded(prop)
@@ -60,15 +62,6 @@ local function isHarvested(entity)
     return harvestedPeds[entity] == true
 end
 
-local function playAnim(dict, clip)
-    lib.requestAnimDict(dict)
-    TaskPlayAnim(cache.ped, dict, clip, 8.0, -8.0, -1, 1, 0, false, false, false)
-end
-
-local function stopAnim()
-    ClearPedTasks(cache.ped)
-end
-
 local function dropBody()
     if not carryingPed or not DoesEntityExist(carryingPed) then
         carryingPed = nil
@@ -77,27 +70,20 @@ local function dropBody()
     end
 
     DetachEntity(carryingPed, true, true)
-    SetEntityCollision(carryingPed, true, true)
-    SetEntityVisible(carryingPed, true)
+    ClientUtils.setPedStored(carryingPed, false)
 
-    local coords = GetEntityCoords(cache.ped)
-    local _, groundZ = GetGroundZFor_3dCoord(coords.x, coords.y, coords.z, false)
-    SetEntityCoords(carryingPed, coords.x, coords.y, groundZ, false, false, false, false)
-    SetPedToRagdoll(carryingPed, 1000, 1000, 0, false, false, false)
+    ClientUtils.placePedOnGround(carryingPed, GetEntityCoords(cache.ped))
 
     checkCrime('drop', GetEntityCoords(carryingPed))
     carryingPed = nil
     stopAnim()
-    lib.notify({ title = 'Body dropped', type = 'info' })
+    notify('Body dropped', nil, 'info')
 end
 
 -- Buyer NPCs
 CreateThread(function()
     for _, buyer in ipairs(Config.Buyers) do
-        local model = joaat(buyer.model)
-        RequestModel(model)
-        while not HasModelLoaded(model) do Wait(0) end
-
+        local model = ClientUtils.loadModel(buyer.model)
         local ped = CreatePed(4, model, buyer.coords.x, buyer.coords.y, buyer.coords.z, buyer.heading, true, false)
         FreezeEntityPosition(ped, true)
         SetEntityInvincible(ped, true)
@@ -123,9 +109,9 @@ CreateThread(function()
                 onSelect = function()
                     local contract = lib.callback.await('custom_organ_harvest:requestContract', false)
                     if contract then
-                        lib.notify({ title = 'New contract', description = ('Need: %s (%s%%+, age ≤%s, %s)'):format(contract.organLabel, contract.minQuality, contract.maxAge, contract.bloodType), type = 'success' })
+                        notify('New contract', ('Need: %s (%s%%+, age ≤%s, %s)'):format(contract.organLabel, contract.minQuality, contract.maxAge, contract.bloodType), 'success')
                     else
-                        lib.notify({ title = 'No contract', description = 'Too many active contracts or on cooldown', type = 'error' })
+                        notify('No contract', 'Too many active contracts or on cooldown', 'error')
                     end
                 end
             },
@@ -145,7 +131,7 @@ CreateThread(function()
                 onSelect = function()
                     local info = lib.callback.await('custom_organ_harvest:getMarketInfo', false, buyer.id)
                     if not info then
-                        lib.notify({ title = 'Market unavailable', type = 'error' })
+                        notify('Market unavailable', nil, 'error')
                         return
                     end
 
@@ -172,11 +158,11 @@ CreateThread(function()
                     if confirm then
                         local total = lib.callback.await('custom_organ_harvest:sellOrgans', false, buyer.id)
                         if total and total > 0 then
-                            lib.notify({ title = 'Sold', description = ('Earned $%s'):format(total), type = 'success' })
+                            notify('Sold', ('Earned $%s'):format(total), 'success')
                         elseif total == 0 then
-                            lib.notify({ title = 'No sale', description = 'No sellable organs or no demand', type = 'error' })
+                            notify('No sale', 'No sellable organs or no demand', 'error')
                         else
-                            lib.notify({ title = 'Sale failed', type = 'error' })
+                            notify('Sale failed', nil, 'error')
                         end
                     end
                 end
@@ -198,14 +184,7 @@ exports.ox_target:addGlobalPed({
         onSelect = function(data)
             local entity = data.entity
 
-            if lib.progressBar({
-                duration = Config.SedateDuration,
-                label = 'Sedating target...',
-                useWhileDead = false,
-                canCancel = true,
-                disable = { move = true, car = true, combat = true },
-                anim = { dict = 'mini@repair', clip = 'fixing_a_ped' }
-            }) then
+            if medicalProgress(Config.SedateDuration, 'Sedating target...') then
                 local netId = NetworkGetNetworkIdFromEntity(entity)
                 local used = lib.callback.await('custom_organ_harvest:sedatePed', false, netId)
                 if used then
@@ -214,10 +193,10 @@ exports.ox_target:addGlobalPed({
                     sedatedPeds[entity] = true
                     checkCrime('sedate', GetEntityCoords(entity))
                     stopAnim()
-                    lib.notify({ title = 'Sedated', description = 'You can now inspect the body', type = 'success' })
+                    notify('Sedated', 'You can now inspect the body', 'success')
                 else
                     stopAnim()
-                    lib.notify({ title = 'Sedation failed', description = 'No magic dust', type = 'error' })
+                    notify('Sedation failed', 'No magic dust', 'error')
                 end
             else
                 stopAnim()
@@ -245,7 +224,7 @@ exports.ox_target:addGlobalPed({
             )
             carryingPed = entity
             checkCrime('carry', GetEntityCoords(carryingPed))
-            lib.notify({ title = 'Body picked up', type = 'info' })
+            notify('Body picked up', nil, 'info')
         end
     },
     {
@@ -258,25 +237,18 @@ exports.ox_target:addGlobalPed({
         end,
         onSelect = function(data)
             local entity = data.entity
-            if lib.progressBar({
-                duration = Config.InspectDuration,
-                label = 'Inspecting organs...',
-                useWhileDead = false,
-                canCancel = true,
-                disable = { move = true, car = true, combat = true },
-                anim = { dict = 'mini@repair', clip = 'fixing_a_ped' }
-            }) then
+            if medicalProgress(Config.InspectDuration, 'Inspecting organs...') then
                 local netId = NetworkGetNetworkIdFromEntity(entity)
                 local organ = lib.callback.await('custom_organ_harvest:inspectPed', false, netId)
                 if organ then
                     inspectedPeds[entity] = organ
                     checkCrime('inspect', GetEntityCoords(entity))
                     stopAnim()
-                    lib.notify({ title = 'Inspection complete', description = ('Found: %s'):format(organ.label), type = 'success' })
+                    notify('Inspection complete', ('Found: %s'):format(organ.label), 'success')
                 else
                     stopAnim()
                     harvestedPeds[entity] = true
-                    lib.notify({ title = 'No organs left', description = 'The body has been fully harvested', type = 'error' })
+                    notify('No organs left', 'The body has been fully harvested', 'error')
                 end
             else
                 stopAnim()
@@ -296,14 +268,7 @@ exports.ox_target:addGlobalPed({
             local organ = inspectedPeds[entity]
             if not organ then return end
 
-            if lib.progressBar({
-                duration = organ.time or Config.ExtractDuration,
-                label = 'Extracting organ...',
-                useWhileDead = false,
-                canCancel = true,
-                disable = { move = true, car = true, combat = true },
-                anim = { dict = 'mini@repair', clip = 'fixing_a_ped' }
-            }) then
+            if medicalProgress(organ.time or Config.ExtractDuration, 'Extracting organ...') then
                 local netId = NetworkGetNetworkIdFromEntity(entity)
                 local weapon = GetPedCauseOfDeath(entity) or 0
                 local added = lib.callback.await('custom_organ_harvest:extractOrgan', false, netId, weapon)
@@ -312,10 +277,10 @@ exports.ox_target:addGlobalPed({
                     checkCrime('extract', GetEntityCoords(entity))
                     stopAnim()
                     local status = added.damaged and ' (damaged)' or ''
-                    lib.notify({ title = 'Organ extracted', description = ('%s%s stored in cooler (quality: %s%%)'):format(added.label, status, added.quality), type = added.damaged and 'warning' or 'success' })
+                    notify('Organ extracted', ('%s%s stored in cooler (quality: %s%%)'):format(added.label, status, added.quality), added.damaged and 'warning' or 'success')
                 else
                     stopAnim()
-                    lib.notify({ title = 'No room', description = 'Get a transplant cooler or it is full', type = 'error' })
+                    notify('No room', 'Get a transplant cooler or it is full', 'error')
                 end
             else
                 stopAnim()
@@ -328,16 +293,16 @@ exports.ox_target:addGlobalPed({
 exports('useHackZero', function()
     local result = lib.callback.await('custom_organ_harvest:useHackZero', false)
     if result then
-        lib.notify({ title = 'Hack success', description = 'You gained $500 and a market lead', type = 'success' })
+        notify('Hack success', 'You gained $500 and a market lead', 'success')
     else
-        lib.notify({ title = 'Hack failed', description = 'No hack zero left', type = 'error' })
+        notify('Hack failed', 'No hack zero left', 'error')
     end
 end)
 
 exports('useCooler', function()
     local info = lib.callback.await('custom_organ_harvest:getCoolerInfo', false)
     if not info then
-        lib.notify({ title = 'No cooler', type = 'error' })
+        notify('No cooler', nil, 'error')
         return
     end
 
@@ -367,8 +332,8 @@ exports('useCooler', function()
             local label = organ.label or organ.name or 'Unknown'
             local quality = organ.quality or 100
             local status = organ.spoiled and 'SPOILED' or ('Quality: %s%%'):format(quality)
-            local harvested = organ.harvestedAt and os.date('%Y-%m-%d %H:%M:%S', organ.harvestedAt) or '?'
-            local expires = organ.expiresAt and os.date('%Y-%m-%d %H:%M:%S', organ.expiresAt) or '?'
+            local harvested = Utils.formatTimestamp(organ.harvestedAt)
+            local expires = Utils.formatTimestamp(organ.expiresAt)
             table.insert(options, {
                 title = ('%s - %s'):format(label, status),
                 description = ('Blood: %s\nAge: %s | Sex: %s\nCause: %s\nHarvested: %s\nExpires: %s\nDonor: %s'):format(
@@ -385,53 +350,43 @@ exports('useCooler', function()
         end
     end
 
-    lib.registerContext({
-        id = 'custom_organ_harvest_cooler',
-        title = 'Transplant Cooler',
-        options = options,
-    })
-    lib.showContext('custom_organ_harvest_cooler')
+    ClientUtils.showMenu('custom_organ_harvest_cooler', 'Transplant Cooler', options)
 end)
 
 exports('refillCoolant', function()
     local ok = lib.callback.await('custom_organ_harvest:refillCoolant', false)
     if ok then
-        lib.notify({ title = 'Coolant added', type = 'success' })
+        notify('Coolant added', nil, 'success')
     else
-        lib.notify({ title = 'No coolant or cooler', type = 'error' })
+        notify('No coolant or cooler', nil, 'error')
     end
 end)
 
 exports('openContracts', function()
     local contracts = lib.callback.await('custom_organ_harvest:getContracts', false)
     if not contracts or #contracts == 0 then
-        lib.notify({ title = 'No active contracts', type = 'info' })
+        notify('No active contracts', nil, 'info')
         return
     end
 
     local options = {}
     for _, contract in ipairs(contracts) do
-        local expires = os.date('%Y-%m-%d %H:%M:%S', contract.expiresAt)
+        local expires = Utils.formatTimestamp(contract.expiresAt)
         table.insert(options, {
             title = ('%s | %s%%+ | age ≤ %s | %s'):format(contract.organLabel, contract.minQuality, contract.maxAge, contract.bloodType),
             description = ('Difficulty %s | Payout $%s | Rep +%s | Expires %s'):format(contract.difficulty, contract.payout, contract.reputation, expires),
             onSelect = function()
                 local ok = lib.callback.await('custom_organ_harvest:completeContract', false, contract.id)
                 if ok then
-                    lib.notify({ title = 'Contract completed', description = ('Earned $%s and %s rep'):format(contract.payout, contract.reputation), type = 'success' })
+                    notify('Contract completed', ('Earned $%s and %s rep'):format(contract.payout, contract.reputation), 'success')
                 else
-                    lib.notify({ title = 'Contract not completed', description = 'You do not have a matching organ', type = 'error' })
+                    notify('Contract not completed', 'You do not have a matching organ', 'error')
                 end
             end,
         })
     end
 
-    lib.registerContext({
-        id = 'custom_organ_harvest_contracts',
-        title = 'Organ Contracts',
-        options = options,
-    })
-    lib.showContext('custom_organ_harvest_contracts')
+    ClientUtils.showMenu('custom_organ_harvest_contracts', 'Organ Contracts', options)
 end)
 
 lib.addKeybind({
@@ -460,14 +415,12 @@ exports.ox_target:addGlobalVehicle({
                 end
 
                 DetachEntity(carryingPed, true, true)
-                SetEntityVisible(carryingPed, false)
-                SetEntityCollision(carryingPed, false, false)
-                FreezeEntityPosition(carryingPed, true)
+                ClientUtils.setPedStored(carryingPed, true)
                 SetEntityCoords(carryingPed, GetEntityCoords(vehicle), false, false, false, false)
                 carriedPeds[vehicle] = carryingPed
                 carryingPed = nil
                 stopAnim()
-                lib.notify({ title = 'Body stored', type = 'success' })
+                notify('Body stored', nil, 'success')
             elseif carriedPeds[vehicle] then
                 local ped = carriedPeds[vehicle]
                 if not DoesEntityExist(ped) then
@@ -475,17 +428,12 @@ exports.ox_target:addGlobalVehicle({
                     return
                 end
 
-                SetEntityVisible(ped, true)
-                SetEntityCollision(ped, true, true)
-                FreezeEntityPosition(ped, false)
-                local coords = GetOffsetFromEntityInWorldCoords(vehicle, 0.0, -2.5, 0.0)
-                local _, groundZ = GetGroundZFor_3dCoord(coords.x, coords.y, coords.z, false)
-                SetEntityCoords(ped, coords.x, coords.y, groundZ, false, false, false, false)
-                SetPedToRagdoll(ped, 1000, 1000, 0, false, false, false)
+                ClientUtils.setPedStored(ped, false)
+                ClientUtils.placePedOnGround(ped, GetOffsetFromEntityInWorldCoords(vehicle, 0.0, -2.5, 0.0))
                 carriedPeds[vehicle] = nil
-                lib.notify({ title = 'Body removed', type = 'success' })
+                notify('Body removed', nil, 'success')
             else
-                lib.notify({ title = 'No body', description = 'You are not carrying a body and this trunk is empty', type = 'error' })
+                notify('No body', 'You are not carrying a body and this trunk is empty', 'error')
             end
         end
     }
