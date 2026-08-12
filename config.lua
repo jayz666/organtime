@@ -8,6 +8,28 @@ Config.Items = {
     hackZero = 'hack_zero',
 }
 
+Config.Security = {
+    -- Maximum distance (in game units) between a player and the entity/buyer they interact with.
+    maxInteractDistance = 5.0,
+    -- Highest witness count accepted from a client before it is clamped.
+    maxWitnesses = 50,
+    -- Minimum delay (ms) between two calls of the same server callback for one player.
+    callbackCooldown = {
+        crimeCheck = 500,
+        sedate = 750,
+        inspect = 750,
+        extract = 750,
+        sell = 1000,
+        cooler = 500,
+        coolant = 1000,
+        contract = 1000,
+        contractComplete = 1000,
+        hackZero = 1000,
+    },
+    -- Jobs that receive organ harvesting dispatch alerts.
+    policeJobs = { 'police', 'sheriff', 'bcso', 'sasp' },
+}
+
 Config.Organs = {
     { name = 'heart',         label = 'Heart',           price = 15000, time = 12000, rarity = 1.0 },
     { name = 'liver',         label = 'Liver',           price = 12000, time = 10000, rarity = 1.0 },
