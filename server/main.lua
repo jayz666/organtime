@@ -5,6 +5,62 @@ end
 
 local inspections = {}
 local pedOrgans = {}
+local rateLimits = {}
+
+local function throttled(source, key)
+    local delay = Config.Security.callbackCooldown[key]
+    if not delay then return false end
+    local now = GetGameTimer()
+    local player = rateLimits[source]
+    if not player then
+        player = {}
+        rateLimits[source] = player
+    end
+    if player[key] and now - player[key] < delay then return true end
+    player[key] = now
+    return false
+end
+
+local function toVector3(coords)
+    if type(coords) == 'vector3' then return coords end
+    if type(coords) == 'table' then
+        local x, y, z = coords.x or coords[1], coords.y or coords[2], coords.z or coords[3]
+        if type(x) == 'number' and type(y) == 'number' and type(z) == 'number' then
+            return vector3(x, y, z)
+        end
+    end
+    return nil
+end
+
+local function getPlayerCoords(source)
+    local ped = GetPlayerPed(source)
+    if not ped or ped == 0 then return nil end
+    return GetEntityCoords(ped)
+end
+
+local function isPlayerPed(entity)
+    for _, playerId in ipairs(GetPlayers()) do
+        if GetPlayerPed(playerId) == entity then return true end
+    end
+    return false
+end
+
+-- Resolves a client supplied network id and makes sure the player is actually
+-- standing next to that ped. Returns nil when the client cannot be trusted.
+local function resolveNearbyPed(source, netId)
+    if type(netId) ~= 'number' or netId ~= netId or netId <= 0 then return nil end
+
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if not entity or entity == 0 or not DoesEntityExist(entity) then return nil end
+    if GetEntityType(entity) ~= 1 then return nil end
+    if isPlayerPed(entity) then return nil end
+
+    local playerCoords = getPlayerCoords(source)
+    if not playerCoords then return nil end
+    if #(playerCoords - GetEntityCoords(entity)) > Config.Security.maxInteractDistance then return nil end
+
+    return entity
+end
 
 local function buildPedOrgans()
     local result = {}
@@ -218,10 +274,29 @@ local playerRisk = {}
 local lastAlert = {}
 local evidence = {}
 
+local function getPoliceSources()
+    local targets = {}
+    for _, playerId in ipairs(GetPlayers()) do
+        local ok, player = pcall(function() return exports.qbx_core:GetPlayer(tonumber(playerId)) end)
+        local job = ok and player and player.PlayerData and player.PlayerData.job
+        if job then
+            for _, name in ipairs(Config.Security.policeJobs) do
+                if job.name == name and job.onduty ~= false then
+                    targets[#targets + 1] = tonumber(playerId)
+                    break
+                end
+            end
+        end
+    end
+    return targets
+end
+
 local function triggerPoliceAlert(source, coords, action)
     local message = ('Organ harvesting %s reported'):format(action)
     if Config.Crime.dispatch == 'custom' then
-        TriggerClientEvent(Config.Crime.dispatchEvent, -1, source, coords, message)
+        for _, playerId in ipairs(getPoliceSources()) do
+            TriggerClientEvent(Config.Crime.dispatchEvent, playerId, source, coords, message)
+        end
     elseif Config.Crime.dispatch == 'qbx_police' then
         pcall(function()
             exports.qbx_police:SendDispatch(coords, message)
@@ -238,16 +313,39 @@ local function scheduleBodyDiscovery(source, coords)
     end)
 end
 
+local function isInCctvRange(coords)
+    local cctv = Config.Crime.cctv
+    if not cctv or not cctv.enabled then return false end
+    for _, camera in ipairs(cctv.cameras) do
+        if #(coords - camera) < cctv.range then return true end
+    end
+    return false
+end
+
 lib.callback.register('custom_organ_harvest:crimeCheck', function(source, action, coords, extras)
     if not Config.Crime.enabled then return false end
-    if not action or not coords then return false end
+    if type(action) ~= 'string' or not Config.Crime.actionChance[action] then return false end
+    if throttled(source, 'crimeCheck') then return false end
+
+    -- The scene of the crime is always taken from the server side player position
+    -- so a client cannot spoof alerts or evidence at arbitrary coordinates.
+    local playerCoords = getPlayerCoords(source)
+    if not playerCoords then return false end
+    local clientCoords = toVector3(coords)
+    if clientCoords and #(playerCoords - clientCoords) <= Config.Security.maxInteractDistance then
+        coords = clientCoords
+    else
+        coords = playerCoords
+    end
 
     local now = os.time()
     if (lastAlert[source] or 0) + Config.Crime.policeAlertCooldown > now then return false end
 
     local base = Config.Crime.actionChance[action] or 0
-    local witnesses = extras and extras.witnesses or 0
-    local cctv = extras and extras.cctv or false
+    local witnesses = tonumber(extras and extras.witnesses) or 0
+    if witnesses ~= witnesses or witnesses < 0 then witnesses = 0 end
+    witnesses = math.min(math.floor(witnesses), Config.Security.maxWitnesses)
+    local cctv = isInCctvRange(coords)
     local risk = playerRisk[source] or 0
 
     local chance = base + (witnesses * Config.Crime.witnessMultiplier)
@@ -332,6 +430,7 @@ end
 
 lib.callback.register('custom_organ_harvest:requestContract', function(source)
     if not Config.Contracts.enabled then return nil end
+    if throttled(source, 'contract') then return nil end
     local now = os.time()
     if (lastContractRequest[source] or 0) + Config.Contracts.requestCooldown > now then return nil end
     lastContractRequest[source] = now
@@ -350,6 +449,8 @@ lib.callback.register('custom_organ_harvest:getContracts', function(source)
 end)
 
 lib.callback.register('custom_organ_harvest:completeContract', function(source, contractId)
+    if type(contractId) ~= 'string' then return false end
+    if throttled(source, 'contractComplete') then return false end
     local contracts = activeContracts[source] or {}
     local index = nil
     for i, c in ipairs(contracts) do
@@ -371,7 +472,8 @@ lib.callback.register('custom_organ_harvest:completeContract', function(source, 
 
     for i, organ in ipairs(organs) do
         if organ.name == contract.organName
-           and organ.quality >= contract.minQuality
+           and not organ.spoiled
+           and (organ.quality or 0) >= contract.minQuality
            and organ.age <= contract.maxAge
            and organ.bloodType == contract.bloodType
         then
@@ -390,11 +492,10 @@ lib.callback.register('custom_organ_harvest:completeContract', function(source, 
     return false
 end)
 
-lib.callback.register('custom_organ_harvest:consumeItem', function(source, item, count)
-    return exports.ox_inventory:RemoveItem(source, item, count or 1)
-end)
-
 lib.callback.register('custom_organ_harvest:sedatePed', function(source, netId)
+    if throttled(source, 'sedate') then return false end
+    if not resolveNearbyPed(source, netId) then return false end
+
     if not pedOrgans[netId] then
         local removed = exports.ox_inventory:RemoveItem(source, Config.Items.magicDust, 1)
         if not removed then return false end
@@ -404,6 +505,9 @@ lib.callback.register('custom_organ_harvest:sedatePed', function(source, netId)
 end)
 
 lib.callback.register('custom_organ_harvest:inspectPed', function(source, netId)
+    if throttled(source, 'inspect') then return false end
+    if not resolveNearbyPed(source, netId) then return false end
+
     local hasScalpel = exports.ox_inventory:Search(source, 'count', Config.Items.scalpel) > 0
     if not hasScalpel then return false end
 
@@ -428,6 +532,13 @@ lib.callback.register('custom_organ_harvest:inspectPed', function(source, netId)
 end)
 
 lib.callback.register('custom_organ_harvest:extractOrgan', function(source, netId, weaponHash)
+    if throttled(source, 'extract') then return false end
+
+    local ped = resolveNearbyPed(source, netId)
+    if not ped then return false end
+
+    weaponHash = tonumber(weaponHash) or 0
+
     local hasBonesaw = exports.ox_inventory:Search(source, 'count', Config.Items.bonesaw) > 0
     if not hasBonesaw then return false end
 
@@ -518,13 +629,15 @@ lib.callback.register('custom_organ_harvest:extractOrgan', function(source, netI
 end)
 
 lib.callback.register('custom_organ_harvest:sellOrgans', function(source, buyerId)
+    if type(buyerId) ~= 'string' then return nil end
+    if throttled(source, 'sell') then return nil end
+
     local buyer = findBuyerById(buyerId)
     if not buyer then return nil end
 
-    local playerPed = GetPlayerPed(source)
-    if not playerPed then return nil end
-    local playerCoords = GetEntityCoords(playerPed)
-    if #(playerCoords - buyer.coords) > 5.0 then return nil end
+    local playerCoords = getPlayerCoords(source)
+    if not playerCoords then return nil end
+    if #(playerCoords - buyer.coords) > Config.Security.maxInteractDistance then return nil end
 
     local data = market[buyerId]
     if not data then return nil end
@@ -550,17 +663,22 @@ lib.callback.register('custom_organ_harvest:sellOrgans', function(source, buyerI
         end
     end
 
+    total = math.max(0, math.floor(total))
+
     metadata.organs = {}
     metadata.lastUpdate = os.time()
     metadata.coolantUntil = metadata.coolantUntil or 0
     exports.ox_inventory:SetMetadata(source, slot.slot, metadata)
 
-    exports.qbx_core:AddMoney(source, 'cash', total, ('Organ sale to %s'):format(buyerId))
+    if total > 0 then
+        exports.qbx_core:AddMoney(source, 'cash', total, ('Organ sale to %s'):format(buyer.id))
+    end
 
     return total
 end)
 
 lib.callback.register('custom_organ_harvest:getMarketInfo', function(source, buyerId)
+    if type(buyerId) ~= 'string' then return nil end
     local buyer = findBuyerById(buyerId)
     if not buyer then return nil end
 
@@ -590,6 +708,7 @@ lib.callback.register('custom_organ_harvest:getMarketInfo', function(source, buy
 end)
 
 lib.callback.register('custom_organ_harvest:useHackZero', function(source)
+    if throttled(source, 'hackZero') then return false end
     local removed = exports.ox_inventory:RemoveItem(source, Config.Items.hackZero, 1)
     if not removed then return false end
 
@@ -598,6 +717,7 @@ lib.callback.register('custom_organ_harvest:useHackZero', function(source)
 end)
 
 lib.callback.register('custom_organ_harvest:getCoolerInfo', function(source)
+    if throttled(source, 'cooler') then return false end
     local slots = exports.ox_inventory:Search(source, 'slots', Config.Items.cooler)
     if not slots or #slots == 0 then return false end
 
@@ -607,6 +727,7 @@ lib.callback.register('custom_organ_harvest:getCoolerInfo', function(source)
 end)
 
 lib.callback.register('custom_organ_harvest:refillCoolant', function(source)
+    if throttled(source, 'coolant') then return false end
     local slots = exports.ox_inventory:Search(source, 'slots', Config.Items.cooler)
     if not slots or #slots == 0 then return false end
 
@@ -625,5 +746,13 @@ lib.callback.register('custom_organ_harvest:refillCoolant', function(source)
 end)
 
 AddEventHandler('playerDropped', function()
-    inspections[source] = nil
+    local src = source
+    inspections[src] = nil
+    playerRisk[src] = nil
+    lastAlert[src] = nil
+    evidence[src] = nil
+    activeContracts[src] = nil
+    lastContractRequest[src] = nil
+    reputation[src] = nil
+    rateLimits[src] = nil
 end)
