@@ -85,6 +85,18 @@ Police alerts are sent through the event configured in `Config.Crime.dispatch`:
 - `qbx_police` - pcalls `exports.qbx_police:SendDispatch`.
 - `none` - only prints to console.
 
+## Error handling
+
+Every server callback that can fail answers with a table: `{ success = true, ... }` on success or
+`{ success = false, error = '<code>' }` on failure. The client maps each code to a
+notification, so players are told what actually went wrong (missing tool, full cooler,
+inventory failure, payment failure, ...) instead of a generic message.
+
+Failures coming from `ox_inventory`, `qbx_core`, `qbx_police` and native calls are
+pcall-wrapped and printed to the server console with an `[ERROR]`/`[WARN]` prefix
+instead of being discarded. Items and organs are only consumed once the operation is
+known to be possible, and payouts are made before the cooler is emptied.
+
 ## Notes
 
 - The supplied PNG images in `install/images/` are named for the items, but you may need to add real images.
