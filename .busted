@@ -1,0 +1,14 @@
+return {
+    _all = {
+        lpath = './?.lua;./?/init.lua',
+        ROOT = { 'spec' },
+        pattern = '_spec%.lua$',
+    },
+    default = {
+        verbose = true,
+    },
+    coverage = {
+        verbose = true,
+        coverage = true,
+    },
+}
